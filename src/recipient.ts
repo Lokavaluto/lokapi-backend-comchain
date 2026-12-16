@@ -5,8 +5,15 @@ import { PlannedTransaction } from '@lokavaluto/lokapi/build/backend/odoo/transa
 import { APIError } from '@com-chain/jsc3l/build/exception'
 
 import { ComchainTransaction } from './transaction'
-import { intCents2strAmount, strAmount2intCents } from './helpers'
+import { intCents2strAmount, isSameAddress, strAmount2intCents } from './helpers'
 import { ttlcache, singleton } from './cache'
+
+/** Delay between two requests about a submitted transaction. */
+const CONFIRMATION_POLL_MS = 500
+/** How long failing requests about a submitted transaction are retried. */
+const CONFIRMATION_ERROR_TIMEOUT_MS = 10000
+/** How long a submitted transaction is waited for before giving up. */
+const CONFIRMATION_TIMEOUT_MS = 60000
 
 
 export class ComchainRecipient extends Recipient implements t.IRecipient {
@@ -23,6 +30,14 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
         // XXXvlab: should be the second
         return `comchain:${this.jsonData.comchain.address}`
         //return `${this.backendId}/user/${this.jsonData.comchain.address}`
+    }
+
+    /**
+     * Comchain addresses are hexadecimal, written with or without
+     * ``0x`` and in any case.
+     */
+    protected normalizeWalletKey (walletKey: string): string {
+        return walletKey.toLowerCase().replace(/^comchain:0x/, 'comchain:')
     }
 
     getSymbol () {
@@ -254,8 +269,8 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
      *   - ``status``: boolean → ``1`` / ``0``
      *
      * After the transaction is submitted, polls until the
-     * transaction is mined (blockHash present) or a 10 s timeout
-     * is reached.
+     * transaction is mined (blockHash present) or a timeout is
+     * reached (see ``waitForTransaction()``).
      */
     async updateAccountForFinancialBackend(accountData: {
         status?: boolean,
@@ -287,7 +302,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                 highLimit ?? cc.bcRead.getCmLimitAbove(address),
             ])
 
-        const clearWallet = await this.backends.comchain.unlockWallet()
+        const clearWallet = await this.fromUserAccount.unlockWallet()
 
         const jsonData = await jsc3l.bcTransaction.setAccountParam(
             clearWallet, address,
@@ -302,29 +317,58 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
             throw new Error('Transaction ID has invalid format')
         }
 
-        let transactionInfo: t.JsonData
-        let totalTime = 0
+        const transactionInfo = await this.waitForTransaction(
+            jsonData,
+            (info) => !!(info.transaction as any)?.blockHash,
+        )
+
+        return transactionInfo.transaction
+    }
+
+    /**
+     * Ask the comchain API about the submitted transaction ``hash``
+     * until ``isConfirmed(info)`` holds, and return that info.
+     *
+     * Gives up with ``PaymentConfirmationMissing`` after 10 s of
+     * failing requests, or when the transaction is still not
+     * confirmed after a minute: the chain can accept a transaction
+     * and never apply it, for instance a pledge refused by its
+     * contract.
+     */
+    private async waitForTransaction (
+        hash: any,
+        isConfirmed: (info: t.JsonData) => boolean,
+    ): Promise<t.JsonData> {
+        const jsc3l = this.parent.jsc3l
+        const wait = () => new Promise(
+            (resolve) => setTimeout(resolve, CONFIRMATION_POLL_MS)
+        )
+        const deadline = Date.now() + CONFIRMATION_TIMEOUT_MS
+        let failingTime = 0
         while (true) {
+            let transactionInfo: t.JsonData
             try {
-                transactionInfo = await jsc3l.ajaxReq.getTransactionInfo(
-                    jsonData,
-                )
+                transactionInfo = await jsc3l.ajaxReq.getTransactionInfo(hash)
             } catch (err) {
-                totalTime += 500
-                if (totalTime >= 10000) {
+                failingTime += CONFIRMATION_POLL_MS
+                if (failingTime >= CONFIRMATION_ERROR_TIMEOUT_MS) {
                     console.error('Timeout or Confirmation Missing', err)
                     throw new e.PaymentConfirmationMissing(
                         "Couldn't get information on last accepted transaction within 10 seconds.",
                     )
                 }
-                await new Promise((resolve) => setTimeout(resolve, 500))
+                await wait()
                 continue
             }
-            if ((transactionInfo.transaction as any)?.blockHash) break
-            await new Promise((resolve) => setTimeout(resolve, 500))
+            if (isConfirmed(transactionInfo)) return transactionInfo
+            if (Date.now() >= deadline) {
+                console.error('Transaction not confirmed', hash, transactionInfo)
+                throw new e.PaymentConfirmationMissing(
+                    'The last accepted transaction was not confirmed within a minute.',
+                )
+            }
+            await wait()
         }
-
-        return transactionInfo.transaction
     }
 
     async prepareTransfer(
@@ -335,6 +379,21 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
     ): Promise<t.ITransaction[]> {
 
         let transactions = []
+
+        // The planned transactions are signed by the wallet they were
+        // prepared for, whatever happens to this recipient meanwhile.
+        const source = this.fromUserAccount
+
+        // A person can pay their other wallets, never the wallet paying
+        const sourceAddress = (source as any)?.address
+        if (
+            sourceAddress &&
+            isSameAddress(sourceAddress, this.jsonData.comchain.address)
+        ) {
+            throw new e.PrepareTransferError(
+                'A wallet can not be paid from itself',
+            )
+        }
 
         signal.throwIfAborted()
 
@@ -355,6 +414,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                 executeData: {
                     fn: this.transferFn.bind(this),
                     args: [
+                        source,
                         transferCm,
                         split.cm,
                         senderMemo,
@@ -375,6 +435,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                 executeData: {
                     fn: this.transferFn.bind(this),
                     args: [
+                        source,
                         transferNant,
                         split.nant,
                         senderMemo,
@@ -391,8 +452,17 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
         const jsc3l = this.parent.jsc3l
         const bcTransaction = jsc3l.bcTransaction
         const pledgeFn = bcTransaction.pledgeAccount.bind(bcTransaction)
+        // The issuing wallet, which signs the pledge
+        const source = this.fromUserAccount
+        // The chain accepts a pledge signed by a wallet without that
+        // right and silently ignores it: refuse before signing.
+        if (!(await source.hasCreditRequestValidationRights())) {
+            throw new e.PermissionDenied(
+                'This wallet is not allowed to credit accounts'
+            )
+        }
 
-        const moneyAccounts = await this.fromUserAccount.getAccounts()
+        const moneyAccounts = await source.getAccounts()
         const nantAccount = moneyAccounts.find((acc) => acc.type === 'Nant')
 
         return [
@@ -406,6 +476,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                     executeData: {
                         fn: this.transferFn.bind(this),
                         args: [
+                            source,
                             pledgeFn,
                             amount,
                             senderMemo,
@@ -418,6 +489,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
     }
 
     private async transferFn (
+        source,
         fn: (
             clearWallet: any,
             destAddress: string,
@@ -430,9 +502,8 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
     ) {
         // XXXvlab: yuck, there need to be a clean up and rationalisation
         //   of these backends and jsonData link madness
-        const comchain = this.backends.comchain
         const jsc3l = this.parent.jsc3l
-        const wallet = comchain.jsonData.wallet
+        const wallet = source.jsonData.wallet
         const destAddress = this.jsonData.comchain.address
         const messageKey = await jsc3l.ajaxReq.getMessageKey(
             `0x${destAddress}`,
@@ -452,7 +523,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
             senderMemo,
             recipientMemo,
         )
-        const clearWallet = await this.backends.comchain.unlockWallet()
+        const clearWallet = await source.unlockWallet()
 
         let jsonData: t.JsonData
         try {
@@ -486,30 +557,10 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
             throw new Error('Transaction ID has invalid format')
         }
 
-        let transactionInfo: t.JsonData
-        let totalTime = 0
-        while (true) {
-            try {
-                transactionInfo = await jsc3l.ajaxReq.getTransactionInfo(
-                    jsonData,
-                )
-            } catch (err) {
-                totalTime += 500
-                if (totalTime >= 10000) {
-                    console.error('Timeout or Confirmation Missing', err)
-                    throw new e.PaymentConfirmationMissing(
-                        "Couldn't get information on last accepted transaction within 10 seconds.",
-                    )
-                }
-                await new Promise((resolve) => setTimeout(resolve, 500))
-                continue
-            }
-
-            if (transactionInfo.add1)
-                break
-            await new Promise((resolve) => setTimeout(resolve, 500))
-        }
-
+        const transactionInfo = await this.waitForTransaction(
+            jsonData,
+            (info) => !!info.add1,
+        )
 
         let reconversionStatusResolve = {}
         reconversionStatusResolve[`${this.backendId}/tx/${transactionInfo.hash}`] = false
@@ -524,8 +575,13 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
                     amount: -transactionInfo.sent,
                 }),
                 odoo: {
+                    // Like the contacts Odoo gives for past transactions
                     addressResolve: Object.fromEntries([
-                        [destAddress, this.jsonData.odoo],
+                        [destAddress, {
+                            ...this.jsonData.odoo,
+                            wallet_label: this.walletLabel || '',
+                            wallet_has_siblings: this.hasSiblingWallets,
+                        }],
                     ]),
                     reconversionStatusResolve,
                 },
@@ -552,7 +608,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
      * to mirror the active state.
      */
     public async validateCreation () {
-        if (!(await this.parent.hasUserAccountValidationRights())) {
+        if (!(await this.fromUserAccount.hasUserAccountValidationRights())) {
             throw new e.PermissionDenied(
                 'You need to be admin to validate creation of wallet',
             )
@@ -582,16 +638,12 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
      * @returns Object
      */
     public async discardCreateRequest (): Promise<void> {
-        const address = this.jsonData.comchain.address
-        const recipient_id = this.jsonData.odoo.id
-        await this.backends.odoo.$post(`/comchain/discard`, {
-            accounts: [
-                {
-                    recipient_id,
-                    address,
-                },
-            ],
-        })
+        if (!(await this.fromUserAccount.hasUserAccountValidationRights())) {
+            throw new e.PermissionDenied('This wallet cannot discard account creation')
+        }
+        await this.fromUserAccount.lccApi.$post(
+            `/wallet/${this.ident}/discard`, null, 'wallet/0',
+        )
     }
 
     @ttlcache({ttl: 15})
@@ -634,12 +686,7 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
         limits: { editable: boolean },
         status: { editable: boolean },
     }> {
-        const callerAccounts = Object.values(this.parent.userAccounts) as any[]
-        const callerIsActive = callerAccounts.some(
-            (a: any) => a.active
-        )
-
-        if (!callerIsActive) {
+        if (!(await this.fromUserAccount.canSetPermissions())) {
             return {
                 accountType: { editable: false, warnings: [] },
                 limits: { editable: false },
@@ -720,4 +767,302 @@ export class ComchainRecipient extends Recipient implements t.IRecipient {
             'Failed to disable account on the financial backend after 3 attempts'
         )
     }
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    const TX_HASH = '0x' + 'a'.repeat(64)
+
+    /** Comchain user account that unlocks to its ``clearWallet``. */
+    function makeWallet (address: string) {
+        const clearWallet = { address }
+        return {
+            address,
+            internalId: `comchain:${address}`,
+            jsonData: { wallet: { address, message_key: { pub: `pub-${address}` } } },
+            clearWallet,
+            unlockWallet: vi.fn(async () => clearWallet),
+            hasCreditRequestValidationRights: vi.fn(async () => true),
+            getAccounts: vi.fn(async () => [
+                { type: 'Nant', getSymbol: async () => 'LEM' },
+            ]),
+        }
+    }
+
+    /**
+     * Recipient bound to ``source`` whose split always is a single
+     * collateralized transfer, on a backend whose comchain library
+     * records the transfers it is asked to sign.
+     */
+    function makeRecipient (source: any) {
+        const bcTransaction = {
+            transferNant: vi.fn(async (..._args: any[]): Promise<string> => TX_HASH),
+            transferCM: vi.fn(async (..._args: any[]): Promise<string> => TX_HASH),
+            pledgeAccount: vi.fn(async (..._args: any[]): Promise<string> => TX_HASH),
+        }
+        const jsc3l = {
+            bcTransaction,
+            ajaxReq: {
+                getMessageKey: vi.fn(async () => ({ public_message_key: 'dest-pub' })),
+                getTransactionInfo: vi.fn(async () => ({
+                    add1: 'dest', hash: TX_HASH, sent: 500, status: 0,
+                    time: 0, addr_from: '0xaaaa', addr_to: '0xbbbb',
+                    direction: 2, type: 'transfer',
+                })),
+            },
+            memo: {
+                getTxMemoCipheredData: vi.fn((senderPub: string) => ({ senderPub })),
+            },
+        }
+        const backend = {
+            internalId: 'comchain:Test', uri: 'comchain://Test', jsc3l, jsonData: {},
+        }
+        const recipient: any = new ComchainRecipient(
+            { comchain: source, odoo: {} },
+            backend,
+            { odoo: { name: 'Bob' }, comchain: { address: 'bbbb' } },
+        )
+        recipient._prepareSplitting = vi.fn(async () => ({
+            split: { cm: '0.00', nant: '5.00' },
+            symbol: { nant: 'LEM' },
+        }))
+        return { recipient, bcTransaction, jsc3l }
+    }
+
+    async function prepareTransfer (recipient: any) {
+        return recipient.prepareTransfer(
+            '5.00', 'memo', 'memo', new AbortController().signal,
+        )
+    }
+
+    describe('ComchainRecipient source wallet', () => {
+
+        it('signs with the wallet the transfer was prepared for', async () => {
+            const walletA = makeWallet('aaaa')
+            const walletB = makeWallet('cccc')
+            const { recipient, bcTransaction, jsc3l } = makeRecipient(walletA)
+
+            const [transaction] = await prepareTransfer(recipient)
+            recipient.backends.comchain = walletB
+            await transaction.execute()
+
+            expect(walletA.unlockWallet).toHaveBeenCalledTimes(1)
+            expect(walletB.unlockWallet).not.toHaveBeenCalled()
+            expect(bcTransaction.transferNant.mock.calls[0][0]).toBe(walletA.clearWallet)
+            expect(jsc3l.memo.getTxMemoCipheredData.mock.calls[0][0]).toBe('pub-aaaa')
+        })
+
+        it('describes the paid wallet in the transaction it returns', async () => {
+            const { recipient, jsc3l } = makeRecipient(makeWallet('aaaa'))
+            // Bob has two wallets in this currency; the one paid is "Shop"
+            recipient.jsonData.odoo = {
+                public_name: 'Bob',
+                monujo_backends: { 'comchain:Test': ['bbbb', 'dddd'] },
+                wallet_labels: { 'comchain:Test': { bbbb: 'Shop' } },
+            }
+            jsc3l.ajaxReq.getTransactionInfo.mockResolvedValue({
+                add1: 'dest', hash: TX_HASH, sent: 500, status: 0,
+                time: 0, addr_from: '0xaaaa', addr_to: '0xbbbb',
+                direction: 1, type: 'transfer',
+            })
+
+            const [transaction] = await prepareTransfer(recipient)
+            const payment = await transaction.execute()
+
+            expect(payment.related).toBe('Bob')
+            expect(payment.relatedWalletLabel).toBe('Shop')
+            expect(payment.relatedWalletHasSiblings).toBe(true)
+        })
+
+        it('refuses to pay the wallet it pays from', async () => {
+            // The recipient is wallet ``bbbb``
+            const { recipient } = makeRecipient(makeWallet('0xBBBB'))
+
+            await expect(prepareTransfer(recipient)).rejects.toThrow(
+                'can not be paid from itself',
+            )
+            expect(recipient._prepareSplitting).not.toHaveBeenCalled()
+        })
+
+        it('does not sign when the source wallet refuses to unlock', async () => {
+            const source = makeWallet('aaaa')
+            source.unlockWallet.mockRejectedValue(
+                new Error('Unlocked key 0xcccc does not belong to wallet 0xaaaa'),
+            )
+            const { recipient, bcTransaction } = makeRecipient(source)
+
+            const [transaction] = await prepareTransfer(recipient)
+
+            await expect(transaction.execute()).rejects.toThrow(
+                'does not belong to wallet',
+            )
+            expect(bcTransaction.transferNant).not.toHaveBeenCalled()
+        })
+
+        it('signs a pledge with the issuing wallet it was prepared for', async () => {
+            const issuer = makeWallet('aaaa')
+            const other = makeWallet('cccc')
+            const { recipient, bcTransaction } = makeRecipient(issuer)
+
+            const [pledge] = await recipient.preparePledge(5, 'memo')
+            recipient.backends.comchain = other
+            await pledge.execute()
+
+            expect(other.unlockWallet).not.toHaveBeenCalled()
+            expect(bcTransaction.pledgeAccount.mock.calls[0][0]).toBe(issuer.clearWallet)
+        })
+
+        it('refuses a pledge from a wallet that may not credit accounts', async () => {
+            const issuer = makeWallet('aaaa')
+            issuer.hasCreditRequestValidationRights.mockResolvedValue(false)
+            const { recipient, bcTransaction } = makeRecipient(issuer)
+
+            await expect(recipient.preparePledge(5, 'memo')).rejects.toMatchObject({
+                name: 'PermissionDenied',
+            })
+            expect(issuer.unlockWallet).not.toHaveBeenCalled()
+            expect(bcTransaction.pledgeAccount).not.toHaveBeenCalled()
+        })
+    })
+
+    describe('ComchainRecipient transaction confirmation', () => {
+
+        /** Execute ``transaction`` while time passes for ``ms``. */
+        async function executeDuring (transaction: any, ms: number) {
+            vi.useFakeTimers()
+            try {
+                const outcome = transaction.execute().then(
+                    (result: any) => ({ result }),
+                    (error: any) => ({ error }),
+                )
+                await vi.advanceTimersByTimeAsync(ms)
+                return await outcome
+            } finally {
+                vi.useRealTimers()
+            }
+        }
+
+        it('waits for a transaction the API does not know yet', async () => {
+            const { recipient, jsc3l } = makeRecipient(makeWallet('aaaa'))
+            const confirmed = await jsc3l.ajaxReq.getTransactionInfo()
+            jsc3l.ajaxReq.getTransactionInfo
+                .mockResolvedValueOnce({ transaction: {} } as any)
+                .mockResolvedValueOnce({ transaction: {} } as any)
+                .mockResolvedValue(confirmed)
+
+            const [transaction] = await prepareTransfer(recipient)
+            const { result, error }: any = await executeDuring(transaction, 2000)
+
+            expect(error).toBeUndefined()
+            expect(result.jsonData.comchain.hash).toBe(TX_HASH)
+        })
+
+        it('gives up on a transaction the chain accepted but never applied', async () => {
+            const { recipient, jsc3l } = makeRecipient(makeWallet('aaaa'))
+            jsc3l.ajaxReq.getTransactionInfo.mockResolvedValue(
+                { transaction: { blockHash: '0x1' } } as any
+            )
+
+            const [pledge] = await recipient.preparePledge(5, 'memo')
+            const { error }: any = await executeDuring(pledge, 61000)
+
+            expect(error).toMatchObject({ name: 'PaymentConfirmationMissing' })
+        })
+
+        it('gives up after 10 seconds of failing requests', async () => {
+            const { recipient, jsc3l } = makeRecipient(makeWallet('aaaa'))
+            jsc3l.ajaxReq.getTransactionInfo.mockRejectedValue(new Error('down'))
+
+            const [transaction] = await prepareTransfer(recipient)
+            const { error }: any = await executeDuring(transaction, 10000)
+
+            expect(error).toMatchObject({ name: 'PaymentConfirmationMissing' })
+            expect(jsc3l.ajaxReq.getTransactionInfo).toHaveBeenCalledTimes(20)
+        })
+    })
+
+    describe('ComchainRecipient wallet designation', () => {
+
+        it('accepts its address with a 0x prefix and in any case', () => {
+            const { recipient } = makeRecipient(makeWallet('aaaa'))
+
+            expect(recipient.isWalletDesignatedBy('comchain:0xBBBB')).toBe(true)
+            expect(recipient.isWalletDesignatedBy('comchain://Test/wallet/BBBB')).toBe(true)
+        })
+
+        it('refuses another address', () => {
+            const { recipient } = makeRecipient(makeWallet('aaaa'))
+
+            expect(recipient.isWalletDesignatedBy('comchain:cccc')).toBe(false)
+        })
+    })
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    describe('ComchainRecipient administration rights', () => {
+
+        /**
+         * Recipient bound to an administrator wallet without any right,
+         * in a backend where another wallet of the user has them all.
+         */
+        function makeRecipient () {
+            const source = {
+                hasUserAccountValidationRights: vi.fn(async () => false),
+                canSetPermissions: vi.fn(async () => false),
+                lccApi: { $post: vi.fn(async () => true) },
+                getCurrencyMgr: vi.fn(async () => ({
+                    bcRead: { getAccountStatus: async () => 1 },
+                })),
+            }
+            const backend = {
+                hasUserAccountValidationRights: async () => true,
+                userAccounts: { other: { active: true } },
+            }
+            const recipient = new ComchainRecipient(
+                { comchain: source },
+                backend,
+                { comchain: { address: 'bbbb' }, odoo: { id: 1 } },
+            )
+            return { source, recipient }
+        }
+
+        it('does not borrow activation rights from another wallet', async () => {
+            const { source, recipient } = makeRecipient()
+
+            await expect(recipient.validateCreation()).rejects.toThrow('admin')
+            expect(source.getCurrencyMgr).not.toHaveBeenCalled()
+            await expect(recipient.discardCreateRequest()).rejects.toThrow(
+                'cannot discard',
+            )
+            expect(source.lccApi.$post).not.toHaveBeenCalled()
+        })
+
+        it('discards a pending wallet through the selected wallet', async () => {
+            const { source, recipient } = makeRecipient()
+            source.hasUserAccountValidationRights.mockResolvedValue(true)
+
+            await recipient.discardCreateRequest()
+
+            expect(source.lccApi.$post).toHaveBeenCalledWith(
+                '/wallet/bbbb/discard', null, 'wallet/0',
+            )
+        })
+
+        it('does not offer edition based on the rights of another wallet', async () => {
+            const { recipient } = makeRecipient()
+
+            expect(await recipient.getAccountEditCapabilities()).toEqual({
+                accountType: { editable: false, warnings: [] },
+                limits: { editable: false },
+                status: { editable: false },
+            })
+        })
+    })
 }

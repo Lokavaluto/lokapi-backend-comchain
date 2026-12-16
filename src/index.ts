@@ -1,7 +1,7 @@
 import Jsc3lAbstract from '@com-chain/jsc3l'
 import * as Jsc3lException from '@com-chain/jsc3l/build/exception'
 
-import { t, e } from '@lokavaluto/lokapi'
+import { t, e, walletLabel } from '@lokavaluto/lokapi'
 import { mux } from '@lokavaluto/lokapi/build/generator'
 import { makePasswordChecker } from '@lokavaluto/lokapi/build/backend/utils'
 import { BackendAbstract } from '@lokavaluto/lokapi/build/backend'
@@ -13,7 +13,12 @@ import { ComchainAccount } from './account'
 import { ComchainRecipient } from './recipient'
 import { ComchainTransaction, isReconversion } from './transaction'
 import { ComchainCreditRequest } from './creditRequest'
-import { intCents2strAmount, strAmount2intCents } from './helpers'
+import {
+    intCents2strAmount,
+    strAmount2intCents,
+    normalizeAddress,
+    isSameAddress,
+} from './helpers'
 import { ttlcache, singleton } from './cache'
 
 interface IJsonDataWithAddress extends t.JsonData {
@@ -169,22 +174,67 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
         return backendBankAccounts
     }
 
-    @singleton
-    public makeRecipients (jsonData: t.JsonData): t.IRecipient[] {
-        const recipients = []
-        if (Object.keys(this.userAccounts).length === 0) {
+    /**
+     * Return the user account of this backend recipients are paid from.
+     *
+     * An explicit ``fromUserAccount`` must designate an active user
+     * account of this backend, and this backend's own instance of it
+     * is returned. Without it, the user's only active account is
+     * used.
+     */
+    private getSourceUserAccount (fromUserAccount?: UserAccount): ComchainUserAccount {
+        const userAccounts = Object.values(this.userAccounts) as ComchainUserAccount[]
+        if (userAccounts.length === 0) {
             throw new Error(
                 'Current user has no account in comchain. Unsupported yet.'
             )
         }
-        if (Object.keys(this.userAccounts).length > 1) {
-            // We will need to select one of the source userAccount of the
-            // current logged in user
-            throw new Error(
-                'Current user has more than one account in comchain. ' +
-                    'Unsupported yet.'
-            )
+        if (fromUserAccount) {
+            const source = this.userAccounts[fromUserAccount.internalId] as ComchainUserAccount
+            if (!source || (fromUserAccount as any).parent?.internalId !== this.internalId) {
+                throw new Error(
+                    `Source wallet ${fromUserAccount.internalId} is not a ` +
+                        `wallet of the current user in ${this.internalId}`
+                )
+            }
+            if (!source.active) {
+                throw new e.InactiveAccount(
+                    `Source wallet ${source.internalId} is not active`
+                )
+            }
+            return source
         }
+        const activeUserAccounts = userAccounts.filter((u) => u.active)
+        if (activeUserAccounts.length === 1) {
+            return activeUserAccounts[0]
+        }
+        throw new Error(
+            `Current user has ${activeUserAccounts.length} active accounts ` +
+                'in comchain: the source wallet must be specified.'
+        )
+    }
+
+    public makeRecipients (
+        jsonData: t.JsonData,
+        fromUserAccount?: UserAccount,
+    ): t.IRecipient[] {
+        // The source is checked on every call, cached recipients
+        // included, as wallets can change state between calls.
+        return this.makeRecipientsFrom(
+            jsonData, this.getSourceUserAccount(fromUserAccount),
+        )
+    }
+
+    @singleton({
+        key: ({ args: [jsonData, source] }) => [
+            jsonData, source.internalId, source.jsonData,
+        ],
+    })
+    private makeRecipientsFrom (
+        jsonData: t.JsonData,
+        source: ComchainUserAccount,
+    ): t.IRecipient[] {
+        const recipients = []
         if (Object.keys(jsonData.monujo_backends).length === 0) {
             throw new Error(
                 'Target recipient has no account in comchain.'
@@ -194,7 +244,7 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
             recipients.push(
                 new ComchainRecipient(
                     {
-                        comchain: Object.values(this.userAccounts)[0],
+                        comchain: source,
                         ...this.backends,
                     },
                     this,
@@ -208,26 +258,14 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
         return recipients
     }
 
-    public makeCreditRequest (jsonData: t.JsonData): Promise<t.ICreditRequest> {
-        const creditRequests = []
-        if (Object.keys(this.userAccounts).length === 0) {
-            throw new Error(
-                'Current user has no account in comchain. Unsupported yet.'
-            )
+    public makeCreditRequest (
+        jsonData: t.JsonData, issuer?: UserAccount,
+    ): Promise<t.ICreditRequest> {
+        const source = this.getSourceUserAccount(issuer)
+        if (jsonData.monujo_backend[0] !== this.internalId) {
+            throw new e.PermissionDenied('Credit request belongs to another currency')
         }
-        if (Object.keys(this.userAccounts).length > 1) {
-            // We will need to select one of the source userAccount of the
-            // current logged in user
-            throw new Error(
-                'Current user has more than one account in comchain. ' +
-                    'Unsupported yet.'
-            )
-        }
-
-        const userAccount = Object.values(
-            this.userAccounts
-        )[0] as ComchainUserAccount
-        return userAccount.makeCreditRequest(jsonData)
+        return source.makeCreditRequest(jsonData)
     }
 
     public async * getTransactions (opts: any): AsyncGenerator {
@@ -256,15 +294,25 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
     private async _registerWallet (
         cipheredWallet: t.JsonData,
         messageKey: string,
-        active: boolean
+        active: boolean,
+        label?: string,
     ) {
 
-        const res = await this.backends.odoo.$post('/comchain/register', {
-            address: cipheredWallet.address,
-            wallet: JSON.stringify(cipheredWallet),
-            message_key: messageKey,
-            active,
-        })
+        let res
+        try {
+            res = await this.backends.odoo.$post('/comchain/register', {
+                address: cipheredWallet.address,
+                wallet: JSON.stringify(cipheredWallet),
+                message_key: messageKey,
+                active,
+                ...(label !== undefined && { label }),
+            })
+        } catch (err) {
+            // e.g. a name already used by another wallet of the person
+            const reason = walletLabel.walletLabelErrorFromResponse(err)
+            if (reason) throw new e.InvalidWalletLabel(reason, err.data)
+            throw err
+        }
         if (res.error) {
             console.error(`Failed to create user account: ${res.error}`)
             if (res.error === 'account already exists') {
@@ -284,6 +332,7 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
             address: cipheredWallet.address,
             wallet: cipheredWallet,
             message_key: messageKey,
+            ...(label !== undefined && { label }),
         })
     }
 
@@ -310,14 +359,22 @@ export default abstract class ComchainBackendAbstract extends BackendAbstract {
 
     public async createUserAccount ({
         password,
-    }): Promise<ComchainUserAccount> {
+        label,
+    }: { password: string, label?: string }): Promise<ComchainUserAccount> {
+        // Check the name before generating keys; Odoo checks it again,
+        // with the uniqueness among the person's wallets.
+        if (label !== undefined) {
+            const reason = walletLabel.checkWalletLabelFormat(label)
+            if (reason) throw new e.InvalidWalletLabel(reason)
+            label = walletLabel.normalizeWalletLabel(label)
+        }
         const { currencyIdent } = parseUri(this.uri)
         const currencyMgr = await this.jsc3l.getCurrencyMgr(currencyIdent)
         const wallet = await currencyMgr.wallet.createWallet()
         const cipheredWallet = wallet.encryptWallet(password)
         const messageKey = wallet.messageKeysFromWallet()
 
-        return await this._registerWallet(cipheredWallet, messageKey, false)
+        return await this._registerWallet(cipheredWallet, messageKey, false, label)
 
     }
 
@@ -572,11 +629,20 @@ export class ComchainUserAccount extends UserAccount {
      * Use `requestLocalPassword` that is provided by the GUI to
      * return the decrypted wallet. You can override this global setting
      * by providing an async function as first argument.
+     *
+     * The decrypted key must be the key of this wallet, so that
+     * nothing is ever signed by another one.
      */
     public async unlockWallet (requestCredentialsFromUserFn?: any) {
         let [_password, wallet] = await this._unlockWallet(
             requestCredentialsFromUserFn
         )
+        if (!isSameAddress(wallet.getAddressString(), this.address)) {
+            throw new Error(
+                `Unlocked key 0x${normalizeAddress(wallet.getAddressString())} ` +
+                    `does not belong to wallet 0x${normalizeAddress(this.address)}`
+            )
+        }
         return wallet
     }
 
@@ -1040,15 +1106,17 @@ if (import.meta.vitest) {
     /**
      * Build a ComchainUserAccount-shaped object whose comchain
      * library mimics jsc3l: its ``wallet`` is only reachable once an
-     * endpoint was acquired, which ``getCurrencyMgr()`` does.
+     * endpoint was acquired, which ``getCurrencyMgr()`` does. The key
+     * it decrypts has address ``unlockedAddress``.
      */
-    function makeAccountWithoutServer () {
+    function makeAccountWithoutServer (unlockedAddress: string = '0xaaaa') {
+        const clearWallet = { getAddressString: () => unlockedAddress }
         const wallet = {
             getWalletFromPrivKeyFile: vi.fn((_json: string, pwd: string) => {
                 if (pwd !== 'good') {
                     throw new Error('Key derivation failed')
                 }
-                return { clear: 'wallet' }
+                return clearWallet
             }),
         }
         const comchain: any = {
@@ -1065,6 +1133,8 @@ if (import.meta.vitest) {
             }),
         }
         return {
+            clearWallet,
+            address: 'aaaa',
             backends: { comchain },
             jsonData: { wallet: { server: { name: 'test-server' } } },
             _errorsCache: new Map<Error, Error>(),
@@ -1093,8 +1163,24 @@ if (import.meta.vitest) {
                 .mockResolvedValueOnce('good')
                 .mockRejectedValue(new Error('password asked again'))
 
-            expect(await account.unlockWallet(askPassword)).toEqual(
-                { clear: 'wallet' }
+            expect(await account.unlockWallet(askPassword)).toBe(
+                account.clearWallet
+            )
+        })
+
+        it('should refuse a decrypted key that is not the key of the wallet', async () => {
+            const account = makeAccountWithoutServer('0xcccc')
+
+            await expect(account.unlockWallet(async () => 'good')).rejects.toThrow(
+                'Unlocked key 0xcccc does not belong to wallet 0xaaaa'
+            )
+        })
+
+        it('should accept its key whatever the case and the 0x prefix', async () => {
+            const account = makeAccountWithoutServer('0xAAAA')
+
+            expect(await account.unlockWallet(async () => 'good')).toBe(
+                account.clearWallet
             )
         })
 
@@ -1107,6 +1193,370 @@ if (import.meta.vitest) {
             expect(await account.requestCredentials(askPassword)).toBe('good')
             expect(askPassword.mock.calls.map((c: any[]) => c[0]))
                 .toEqual(['firstTry', 'failedUnlock'])
+        })
+    })
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    /**
+     * Backend ``comchain:Test`` whose current user has the given
+     * wallets, keyed like ``userAccounts`` by internal id.
+     */
+    function makeBackend (wallets: { address: string, active: boolean }[]) {
+        const backend: any = Object.create(ComchainBackendAbstract.prototype)
+        let userAccounts: any
+        // Like a refresh of the user's accounts, gives the backend new
+        // user account instances.
+        const setWallets = (newWallets: { address: string, active: boolean }[]) => {
+            userAccounts = Object.fromEntries(newWallets.map(({ address, active }) => [
+                `comchain:${address}`,
+                {
+                    internalId: `comchain:${address}`,
+                    address,
+                    jsonData: { wallet: { address }, active },
+                    get active () { return this.jsonData.active },
+                    parent: backend,
+                },
+            ]))
+            return userAccounts
+        }
+        setWallets(wallets)
+        Object.defineProperty(backend, 'internalId', { value: 'comchain:Test' })
+        Object.defineProperty(backend, 'userAccounts', { get: () => userAccounts })
+        backend.backends = { odoo: {} }
+        return { backend, userAccounts, setWallets }
+    }
+
+    function partner (destinations = ['dddd']) {
+        return { name: 'Bob', monujo_backends: { 'comchain:Test': destinations } }
+    }
+
+    describe('ComchainBackend.makeRecipients source wallet', () => {
+
+        it('binds recipients to the explicit source wallet', () => {
+            const { backend, userAccounts } = makeBackend([
+                { address: 'aaaa', active: true },
+                { address: 'bbbb', active: true },
+            ])
+
+            const recipients = backend.makeRecipients(
+                partner(['dddd', 'eeee']), userAccounts['comchain:bbbb'],
+            )
+
+            expect(recipients.map((r: any) => r.fromUserAccount)).toEqual([
+                userAccounts['comchain:bbbb'], userAccounts['comchain:bbbb'],
+            ])
+        })
+
+        it("uses this backend's instance of an explicit source wallet", () => {
+            const { backend, userAccounts } = makeBackend([
+                { address: 'aaaa', active: true },
+                { address: 'bbbb', active: true },
+            ])
+            const copy = { internalId: 'comchain:bbbb', active: true, parent: backend }
+
+            const [recipient] = backend.makeRecipients(partner(), copy)
+
+            expect(recipient.fromUserAccount).toBe(userAccounts['comchain:bbbb'])
+        })
+
+        it('refuses an inactive explicit source wallet', () => {
+            const { backend, userAccounts } = makeBackend([
+                { address: 'aaaa', active: true },
+                { address: 'bbbb', active: false },
+            ])
+
+            expect(() => backend.makeRecipients(
+                partner(), userAccounts['comchain:bbbb'],
+            )).toThrow(e.InactiveAccount)
+        })
+
+        it('refuses an explicit source wallet the user does not have', () => {
+            const { backend } = makeBackend([{ address: 'aaaa', active: true }])
+            const unknown = { internalId: 'comchain:cccc', active: true, parent: backend }
+
+            expect(() => backend.makeRecipients(partner(), unknown)).toThrow(
+                'is not a wallet of the current user',
+            )
+        })
+
+        it('refuses an explicit source wallet of another currency', () => {
+            const { backend } = makeBackend([{ address: 'aaaa', active: true }])
+            const other = {
+                internalId: 'comchain:aaaa', active: true,
+                parent: { internalId: 'comchain:Other' },
+            }
+
+            expect(() => backend.makeRecipients(partner(), other)).toThrow(
+                'is not a wallet of the current user',
+            )
+        })
+
+        it('uses the only active wallet when no source is given', () => {
+            const { backend, userAccounts } = makeBackend([
+                { address: 'aaaa', active: false },
+                { address: 'bbbb', active: true },
+            ])
+
+            const [recipient] = backend.makeRecipients(partner())
+
+            expect(recipient.fromUserAccount).toBe(userAccounts['comchain:bbbb'])
+        })
+
+        it("refuses the user's only wallet when it is inactive", () => {
+            const { backend } = makeBackend([{ address: 'aaaa', active: false }])
+
+            expect(() => backend.makeRecipients(partner())).toThrow(
+                'the source wallet must be specified',
+            )
+        })
+
+        it('refuses to choose between several active wallets', () => {
+            const { backend } = makeBackend([
+                { address: 'aaaa', active: true },
+                { address: 'bbbb', active: true },
+            ])
+
+            expect(() => backend.makeRecipients(partner())).toThrow(
+                'the source wallet must be specified',
+            )
+        })
+
+        it('caches recipients per source wallet', () => {
+            const { backend, userAccounts } = makeBackend([
+                { address: 'aaaa', active: true },
+                { address: 'bbbb', active: true },
+            ])
+            const data = partner()
+
+            const fromA = backend.makeRecipients(data, userAccounts['comchain:aaaa'])
+            const fromB = backend.makeRecipients(data, userAccounts['comchain:bbbb'])
+
+            expect(backend.makeRecipients(data, userAccounts['comchain:aaaa'])).toBe(fromA)
+            expect(fromB).not.toBe(fromA)
+            expect(fromB[0].fromUserAccount).toBe(userAccounts['comchain:bbbb'])
+        })
+
+        it('sets a favorite on one wallet of a recipient with several', async () => {
+            const { backend, userAccounts } = makeBackend([{ address: 'aaaa', active: true }])
+            const $post = vi.fn(async () => ({}))
+            userAccounts['comchain:aaaa'].lccApi = { $post }
+            const data = { ...partner(['dddd', 'eeee']), wallet_favorites: {} }
+
+            const [first, second] = backend.makeRecipients(data, userAccounts['comchain:aaaa'])
+            await first.toggleFavorite()
+
+            expect($post).toHaveBeenCalledWith('/wallet/dddd/favorite/set', null, 'wallet/0')
+            expect([first.is_favorite, second.is_favorite]).toEqual([true, false])
+            expect(data.wallet_favorites).toEqual({ 'comchain:Test': ['dddd'] })
+        })
+
+        it('refuses an explicit source of another currency after a cached call', () => {
+            const { backend, userAccounts } = makeBackend([{ address: 'aaaa', active: true }])
+            const data = partner()
+            backend.makeRecipients(data, userAccounts['comchain:aaaa'])
+            const other = {
+                internalId: 'comchain:aaaa', active: true,
+                parent: { internalId: 'comchain:Other' },
+            }
+
+            expect(() => backend.makeRecipients(data, other)).toThrow(
+                'is not a wallet of the current user',
+            )
+        })
+
+        it('refuses an explicit source that became inactive after a cached call', () => {
+            const { backend, userAccounts } = makeBackend([{ address: 'aaaa', active: true }])
+            const data = partner()
+            const walletA = userAccounts['comchain:aaaa']
+            backend.makeRecipients(data, walletA)
+
+            walletA.jsonData.active = false
+
+            expect(() => backend.makeRecipients(data, walletA)).toThrow(e.InactiveAccount)
+        })
+
+        it('follows the active wallet when no source is given', () => {
+            const { backend, userAccounts } = makeBackend([
+                { address: 'aaaa', active: true },
+                { address: 'bbbb', active: false },
+            ])
+            const data = partner()
+            const fromA = backend.makeRecipients(data)
+
+            userAccounts['comchain:aaaa'].jsonData.active = false
+            userAccounts['comchain:bbbb'].jsonData.active = true
+            const [recipient] = backend.makeRecipients(data)
+
+            expect(recipient.fromUserAccount).toBe(userAccounts['comchain:bbbb'])
+            expect(fromA[0].fromUserAccount).toBe(userAccounts['comchain:aaaa'])
+        })
+
+        it('refuses when a second wallet became active after a cached call', () => {
+            const { backend, userAccounts } = makeBackend([
+                { address: 'aaaa', active: true },
+                { address: 'bbbb', active: false },
+            ])
+            const data = partner()
+            backend.makeRecipients(data)
+
+            userAccounts['comchain:bbbb'].jsonData.active = true
+
+            expect(() => backend.makeRecipients(data)).toThrow(
+                'the source wallet must be specified',
+            )
+        })
+
+        it('binds to the current instance of a wallet after its accounts changed', () => {
+            const { backend, userAccounts, setWallets } = makeBackend([
+                { address: 'aaaa', active: true },
+            ])
+            const data = partner()
+            const before = backend.makeRecipients(data, userAccounts['comchain:aaaa'])
+
+            const refreshed = setWallets([{ address: 'aaaa', active: true }])
+            refreshed['comchain:aaaa'].jsonData.refreshed = true
+            const [recipient] = backend.makeRecipients(data, userAccounts['comchain:aaaa'])
+
+            expect(recipient.fromUserAccount).toBe(refreshed['comchain:aaaa'])
+            expect(before[0].fromUserAccount).toBe(userAccounts['comchain:aaaa'])
+        })
+    })
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    function registrationBackend () {
+        const backend: any = Object.create(ComchainBackendAbstract.prototype)
+        Object.defineProperty(backend, 'uri', { value: 'comchain://Test' })
+        const cipheredWallet = { address: 'abcd', server: { name: 'Test' } }
+        const createWallet = vi.fn(async () => ({
+            encryptWallet: vi.fn(() => cipheredWallet),
+            messageKeysFromWallet: vi.fn(() => 'message-key'),
+        }))
+        Object.defineProperty(backend, 'jsc3l', {
+            value: { getCurrencyMgr: vi.fn(async () => ({ wallet: { createWallet } })) },
+        })
+        const post = vi.fn(async (_path: string, _body: any) => true)
+        backend.backends = { odoo: { $post: post } }
+        backend.getSubBackend = vi.fn((_jsc3l, data) => data)
+        return { backend, post, createWallet }
+    }
+
+    describe('ComchainBackend wallet name at creation', () => {
+        it('registers the trimmed name with the wallet and returns it immediately', async () => {
+            const { backend, post } = registrationBackend()
+            const wallet = await backend.createUserAccount({ password: 'secret', label: '  Shop  ' })
+            expect(post).toHaveBeenCalledWith('/comchain/register', expect.objectContaining({
+                address: 'abcd', label: 'Shop', active: false,
+            }))
+            expect(post).toHaveBeenCalledTimes(1)
+            expect(wallet.label).toBe('Shop')
+        })
+
+        it.each([
+            ['', 'required'],
+            ['   ', 'required'],
+            ['x'.repeat(31), 'too-long'],
+            ['a/b', 'invalid-characters'],
+            ["atelier'", 'invalid-characters'],
+        ])('refuses the invalid name %j before generating keys', async (label, reason) => {
+            const { backend, post, createWallet } = registrationBackend()
+            await expect(backend.createUserAccount({ password: 'secret', label }))
+                .rejects.toMatchObject({ name: 'InvalidWalletLabel', reason })
+            expect(createWallet).not.toHaveBeenCalled()
+            expect(post).not.toHaveBeenCalled()
+        })
+
+        it('sends the name as stored by Odoo', async () => {
+            const { backend, post } = registrationBackend()
+            await backend.createUserAccount({ password: 'secret', label: ' Shop   2 ' })
+            expect(post.mock.calls[0][1]).toMatchObject({ label: 'Shop 2' })
+        })
+
+        it('reports a name refused by Odoo as InvalidWalletLabel', async () => {
+            const { backend, post } = registrationBackend()
+            post.mockRejectedValueOnce(new httpRequestExc.HttpError(
+                400, 'BAD REQUEST',
+                JSON.stringify({ code: 400, description: '<p>[label-not-unique] Taken.</p>' }),
+                null,
+            ))
+            await expect(backend.createUserAccount({ password: 'secret', label: 'Shop' }))
+                .rejects.toMatchObject({ name: 'InvalidWalletLabel', reason: 'not-unique' })
+        })
+
+        it('keeps the legacy registration payload when no name was provided', async () => {
+            const { backend, post } = registrationBackend()
+            await backend.createUserAccount({ password: 'secret' })
+            expect(post.mock.calls[0][1]).not.toHaveProperty('label')
+        })
+    })
+}
+
+
+/* @skip-prod-transpilation */
+if (import.meta.vitest) {
+    const { describe, it, expect, vi } = import.meta.vitest
+
+    describe('ComchainBackend.makeCreditRequest issuing wallet', () => {
+
+        /** Backend ``comchain:Test`` whose user has wallets ``aaaa`` and ``bbbb``. */
+        function makeBackend () {
+            const backend: any = Object.create(ComchainBackendAbstract.prototype)
+            Object.defineProperty(backend, 'internalId', { value: 'comchain:Test' })
+            const makeWallet = (address: string) => ({
+                internalId: `comchain:${address}`,
+                parent: backend,
+                active: true,
+                makeCreditRequest: vi.fn(async () => address),
+            })
+            const first = makeWallet('aaaa')
+            const second = makeWallet('bbbb')
+            Object.defineProperty(backend, 'userAccounts', {
+                value: { [first.internalId]: first, [second.internalId]: second },
+            })
+            return { backend, first, second }
+        }
+
+        const data = { monujo_backend: ['comchain:Test', 'cccc'] }
+
+        it('builds the credit request from the selected issuing wallet', async () => {
+            const { backend, first, second } = makeBackend()
+
+            expect(await backend.makeCreditRequest(data, second)).toBe('bbbb')
+            expect(first.makeCreditRequest).not.toHaveBeenCalled()
+            expect(second.makeCreditRequest).toHaveBeenCalledWith(data)
+        })
+
+        it('refuses to choose between several wallets', () => {
+            const { backend } = makeBackend()
+
+            expect(() => backend.makeCreditRequest(data)).toThrow(
+                'source wallet must be specified',
+            )
+        })
+
+        it('refuses an issuing wallet of another backend', () => {
+            const { backend, second } = makeBackend()
+
+            expect(() => backend.makeCreditRequest(
+                data, { ...second, parent: {} },
+            )).toThrow('is not a wallet of the current user')
+        })
+
+        it('refuses a credit request of another currency', () => {
+            const { backend, second } = makeBackend()
+
+            expect(() => backend.makeCreditRequest(
+                { monujo_backend: ['comchain:Other', 'cccc'] }, second,
+            )).toThrow('another currency')
         })
     })
 }
